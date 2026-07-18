@@ -46,6 +46,7 @@
   .pill{display:inline-block; padding:1px 7px; border-radius:999px; font-size:11px; font-weight:600}
   .pill.msc{background:rgba(245,158,11,.16); color:var(--warn)}
   .pill.dup{background:rgba(56,189,248,.16); color:var(--accent)}
+  .pill.enr{background:rgba(34,197,94,.16); color:var(--ok)}
   .qty{width:64px !important; text-align:center}
   .del{color:var(--danger); background:none; border:0; font-size:18px; padding:2px 6px; width:auto}
   .empty{color:var(--muted); text-align:center; padding:22px 8px; font-size:14px}
@@ -92,6 +93,19 @@
       <summary>No camera? Paste a scan / MPN manually</summary>
       <textarea id="manual" placeholder="Paste a raw barcode string ([)>06...) or type an MPN, one per line"></textarea>
       <button class="sec" id="addManual" style="margin-top:8px">Add pasted line(s)</button>
+    </details>
+    <details style="margin-top:10px" id="enrichPanel">
+      <summary>DigiKey enrichment (pull description, category, price…)</summary>
+      <p class="hint" style="margin:8px 2px">Labels only carry the MPN, so descriptions/manufacturer/category come from the DigiKey API via your proxy (see README). Paste your proxy URL once — it's remembered on this phone.</p>
+      <input id="proxyUrl" placeholder="https://av-digikey-proxy.你的.workers.dev" style="width:100%; background:var(--card2); color:var(--txt); border:1px solid var(--line); border-radius:8px; padding:9px; font:inherit; font-size:13px">
+      <label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-size:14px">
+        <input type="checkbox" id="autoEnrich" style="width:20px; height:20px"> Auto-enrich each scan
+      </label>
+      <div class="row" style="margin-top:10px">
+        <button class="sec" id="enrichAllBtn">Enrich all parts now</button>
+        <button class="sec" id="testProxyBtn" style="flex:0 0 96px">Test</button>
+      </div>
+      <div class="status" id="enrichStatus"></div>
     </details>
   </div>
 
@@ -213,6 +227,7 @@ function parseBarcode(raw){
 // ---- state + merge ---------------------------------------------------
 let PARTS = [];               // list of part objects
 function keyOf(p){ return (p.mpn||p.dk_pn||"").trim().toUpperCase(); }
+function findPart(p){ const k=keyOf(p); return PARTS.find(x=>keyOf(x)===k); }
 
 function addPart(p){
   const k=keyOf(p);
@@ -237,8 +252,11 @@ function addPart(p){
 }
 
 // ---- CSV (identical column set to dk2inventree.py) -------------------
+// Core InvenTree-import columns (must match dk2inventree.py) + optional catalog
+// extras appended at the end so the importer can ignore them if unmapped.
 const OUT_COLUMNS = ["name","description","category","IPN","keywords","notes",
-  "active","component","purchaseable","manufacturer","MPN","supplier","SKU","quantity"];
+  "active","component","purchaseable","manufacturer","MPN","supplier","SKU","quantity",
+  "datasheet","package","unit_price","currency","dk_stock"];
 function csvCell(v){
   v = (v==null)?"":String(v);
   return /[",\n]/.test(v) ? '"'+v.replace(/"/g,'""')+'"' : v;
@@ -252,7 +270,8 @@ function buildCSV(){
     if(p.dk_pn) note+=" DK#="+p.dk_pn+".";
     if(p.customer_ref && p.customer_ref!==p.dk_pn) note+=" CustRef="+p.customer_ref+".";
     const rec=[name,desc,p.category,"",(p.keywords||"").trim(),note,
-      "True","True","True",p.manufacturer||"",p.mpn||"","DigiKey",p.dk_pn||"",p.quantity||0];
+      "True","True","True",p.manufacturer||"",p.mpn||"","DigiKey",p.dk_pn||"",p.quantity||0,
+      p.datasheet||"",p.package||"",p.unit_price||"",p.currency||"",p.dk_stock||""];
     lines.push(rec.map(csvCell).join(","));
   }
   return lines.join("\r\n")+"\r\n";
@@ -283,7 +302,11 @@ function render(){
       '<td><input data-i="'+i+'" data-f="mpn" value="'+esc(p.mpn||p.dk_pn)+'" class="mono">'+
         (p.manufacturer?'<div class="k" style="font-size:11px">'+esc(p.manufacturer)+'</div>':'')+
         (p.description?'<div class="k" style="font-size:11px">'+esc(p.description)+'</div>':'')+
+        ((p.unit_price||p.dk_stock)?'<div class="k" style="font-size:11px">'+
+            (p.unit_price?('~'+esc(p.currency||'')+' '+esc(p.unit_price)+' ea'):'')+
+            (p.dk_stock?('  ·  DK stock '+esc(p.dk_stock)):'')+'</div>':'')+
         (isMsc?' <span class="pill msc">set category</span>':'')+
+        (p._enriched?' <span class="pill enr">enriched</span>':'')+
         (p._dup?' <span class="pill dup">merged</span>':'')+
       '</td>'+
       '<td><select data-i="'+i+'" data-f="category">'+
@@ -459,11 +482,11 @@ function onDecode(text){
   if(text===lastText && now-lastAt<2500) return;   // debounce same label
   lastText=text; lastAt=now;
   const p=parseBarcode(text);
-  if(p){ addPart(p); render(); }
+  if(p){ const added=addPart(p); render(); if(added && !p._dup) maybeAutoEnrich(findPart(p)); }
   else {
     // not a DigiKey 15434 barcode: maybe a 1D code carrying a bare MPN
     const t=(text||"").trim();
-    if(t){ addPart({source:"scan",mpn:t,dk_pn:"",customer_ref:"",manufacturer:"",description:"",keywords:"",quantity:0}); render(); }
+    if(t){ const np={source:"scan",mpn:t,dk_pn:"",customer_ref:"",manufacturer:"",description:"",keywords:"",quantity:0}; if(addPart(np)){ render(); maybeAutoEnrich(findPart(np)); } }
   }
 }
 let torchOn=false;
@@ -472,6 +495,82 @@ torchBtn.addEventListener("click",async()=>{
   torchOn=!torchOn;
   try{ await track.applyConstraints({advanced:[{torch:torchOn}]}); }catch(_){}
 });
+
+// ---- DigiKey enrichment (via your proxy) -----------------------------
+const proxyInput=document.getElementById("proxyUrl");
+const autoEnrichCb=document.getElementById("autoEnrich");
+const enrichStatus=document.getElementById("enrichStatus");
+// remember settings on this device
+try{
+  proxyInput.value = localStorage.getItem("av_proxy_url") || "";
+  autoEnrichCb.checked = localStorage.getItem("av_auto_enrich")==="1";
+}catch(_){}
+proxyInput.addEventListener("change",()=>{ try{ localStorage.setItem("av_proxy_url", proxyInput.value.trim()); }catch(_){} });
+autoEnrichCb.addEventListener("change",()=>{ try{ localStorage.setItem("av_auto_enrich", autoEnrichCb.checked?"1":"0"); }catch(_){} });
+
+function proxyBase(){ return (proxyInput.value||"").trim().replace(/\/+$/,""); }
+
+async function enrichOne(p){
+  const base=proxyBase();
+  if(!base) return {ok:false,error:"no proxy URL set"};
+  const q = p.mpn || p.dk_pn;
+  if(!q) return {ok:false,error:"no MPN"};
+  const url = base + "/lookup?pn=" + encodeURIComponent(q);
+  const r = await fetch(url, {method:"GET"});
+  const data = await r.json();
+  if(!data || !data.ok) return {ok:false,error:(data&&data.error)||"lookup failed"};
+  // fill blanks; don't overwrite anything the user already edited
+  if(!p.manufacturer && data.manufacturer) p.manufacturer=data.manufacturer;
+  if(!p.description && data.description) p.description=data.description;
+  if(data.ccc && (p.ccc==="MSC" || !p.ccc)){ p.ccc=data.ccc; p.category=data.category; }
+  if(!p.datasheet && data.datasheet) p.datasheet=data.datasheet;
+  if(!p.package && data.package) p.package=data.package;
+  if(!p.unit_price && data.unitPrice) { p.unit_price=data.unitPrice; p.currency=data.currency||"USD"; }
+  if(!p.dk_stock && (data.stock||data.stock===0)) p.dk_stock=data.stock;
+  if(!p.dk_pn && data.dkPartNumber) p.dk_pn=data.dkPartNumber;
+  p._enriched=true;
+  return {ok:true};
+}
+
+async function enrichAll(){
+  const base=proxyBase();
+  if(!base){ enrichStatus.textContent="Set your proxy URL first."; enrichStatus.className="status err"; return; }
+  const todo = PARTS.filter(p=>!p._enriched);
+  if(!todo.length){ enrichStatus.textContent="All parts already enriched."; enrichStatus.className="status ok"; return; }
+  let done=0, failed=0;
+  for(const p of todo){
+    enrichStatus.className="status"; enrichStatus.textContent="Enriching "+(done+failed+1)+"/"+todo.length+"…";
+    try{ const res=await enrichOne(p); if(res.ok) done++; else failed++; }
+    catch(_){ failed++; }
+    render();
+  }
+  enrichStatus.className="status "+(failed?"":"ok");
+  enrichStatus.textContent="Enriched "+done+" part(s)"+(failed?(", "+failed+" failed (not found or proxy error)"):"")+".";
+}
+
+async function testProxy(){
+  const base=proxyBase();
+  if(!base){ enrichStatus.textContent="Enter the proxy URL first."; enrichStatus.className="status err"; return; }
+  enrichStatus.className="status"; enrichStatus.textContent="Testing proxy…";
+  try{
+    const r=await fetch(base+"/lookup?pn=RC0402FR-0710KL");
+    const d=await r.json();
+    if(d && d.ok){ enrichStatus.className="status ok"; enrichStatus.textContent="✓ Proxy works — sample: "+(d.description||d.manufacturer||"ok"); }
+    else if(d){ enrichStatus.className="status err"; enrichStatus.textContent="Proxy replied but: "+(d.error||"unknown"); }
+  }catch(e){
+    enrichStatus.className="status err";
+    enrichStatus.textContent="Couldn't reach proxy ("+(e.message||e)+"). Check the URL and that the Worker is deployed.";
+  }
+}
+
+document.getElementById("enrichAllBtn").addEventListener("click",enrichAll);
+document.getElementById("testProxyBtn").addEventListener("click",testProxy);
+
+// hook: auto-enrich a freshly added part if enabled
+async function maybeAutoEnrich(p){
+  if(!autoEnrichCb.checked || !proxyBase()) return;
+  try{ await enrichOne(p); render(); }catch(_){}
+}
 
 // ---- manual add ------------------------------------------------------
 document.getElementById("addManual").addEventListener("click",()=>{
